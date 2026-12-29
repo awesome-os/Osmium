@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.awesome-os.osmium",
+  "name": "Awesome-OS Osmium",
+  "version": "0.1.0",
+  "releaseUrl": "https://github.com/awesome-os/Osmium/releases/tag/v0.1.0",
+  "provides": [
+    "osmium.input.v1",
+    "sectium.display.v1",
+    "sectium.portal.ext.v1"
+  ],
+  "requires": [
+    {
+      "id": "io.github.awesome-os.ugdf",
+      "version": "0.1.0",
+      "releaseUrl": "https://github.com/awesome-os/UGDF/releases/tag/v0.1.0",
+      "wireHeaderUrl": "https://github.com/awesome-os/UGDF/releases/download/v0.1.0/ugdf_wire.h",
+      "codecHeaderUrl": "https://github.com/awesome-os/UGDF/releases/download/v0.1.0/ugdf_video_codec.h"
+    },
+    {
+      "id": "io.github.awesome-os.cap-chromium-content",
+      "version": "0.0.0-t56151f95.02b571c0.95b40cc2.0",
+      "releaseUrl": "https://github.com/awesome-os/cap-chromium-content/releases/tag/v0.0.0-t56151f95.02b571c0.95b40cc2.0"
+    }
+  ]
+}

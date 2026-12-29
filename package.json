@@ -1,0 +1,11 @@
+{
+  "name": "@awesome-os/osmium",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Osmium desktop/input/display layer built on top of UGDF/1.0 (one-way dependency: Osmium -> UGDF).",
+  "scripts": {
+    "test": "node --test osmium-input/*.test.mts sectium-device/*.test.mts"
+  }
+}
