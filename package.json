@@ -6,6 +6,6 @@
   "license": "Apache-2.0",
   "description": "Osmium desktop/input/display layer built on top of UGDF/1.0 (one-way dependency: Osmium -> UGDF).",
   "scripts": {
-    "test": "node --test osmium-input/*.test.mts sectium-device/*.test.mts"
+    "test": "node --test osmium-input/*.test.mts sectium-device/*.test.mts osmium-web-sink/*.test.mts"
   }
 }
