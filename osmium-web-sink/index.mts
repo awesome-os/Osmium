@@ -12,6 +12,10 @@
  *   - `GET  /api/events`         — SSE live state updates
  *   - `POST /api/input`          — capability-gated (`input.send`) HID forwarding
  *   - `POST /api/portal-ext`     — capability-gated (`clipboard.ask`) portal ext
+ *   - `POST /api/webrtc/offer`   — capability-gated (`display.view`) SDP offer
+ *   - `POST /api/webrtc/answer`  — capability-gated (`display.view`) SDP answer
+ *   - `POST /api/webrtc/ice`     — capability-gated (`display.view`) ICE candidate
+ *   - `GET  /api/webrtc/state`   — capability-gated (`display.view`) signaling state
  *
  * Strictly `erasableSyntaxOnly: true` & zero npm dependencies.
  */
@@ -54,6 +58,87 @@ export interface OsmiumWebSinkOptions {
   readonly host?: string;
   readonly grantedScopes?: readonly DisplayCapabilityScope[];
   readonly session?: RemoteDisplaySession;
+}
+
+export interface WebRtcSessionDescription {
+  readonly type: 'offer' | 'answer';
+  readonly sdp: string;
+  readonly updatedAt: number;
+}
+
+export interface WebRtcIceCandidate {
+  readonly candidate: string;
+  readonly sdpMid: string | null;
+  readonly sdpMLineIndex: number | null;
+  readonly addedAt: number;
+}
+
+export interface WebRtcSignalingSession {
+  readonly sessionId: string;
+  readonly offer: WebRtcSessionDescription | null;
+  readonly answer: WebRtcSessionDescription | null;
+  readonly candidates: readonly WebRtcIceCandidate[];
+  readonly isHardwareCodec: false;
+}
+
+const SESSION_ID_PATTERN = /^[a-zA-Z0-9._-]{1,128}$/;
+const MAX_SDP_BYTES = 65_536;
+const MAX_CANDIDATE_BYTES = 4_096;
+const MAX_ICE_CANDIDATES_PER_SESSION = 128;
+
+function normalizeSessionId(raw: unknown): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  return SESSION_ID_PATTERN.test(trimmed) ? trimmed : null;
+}
+
+function validateSdp(
+  body: Record<string, unknown>,
+  expectedType: 'offer' | 'answer',
+): { readonly ok: true; readonly sdp: string } | { readonly ok: false; readonly error: string } {
+  if (body.type !== expectedType) {
+    return { ok: false, error: `Invalid SDP type: expected "${expectedType}"` };
+  }
+  if (typeof body.sdp !== 'string' || body.sdp.trim().length === 0) {
+    return { ok: false, error: 'Missing or empty SDP payload' };
+  }
+  if (Buffer.byteLength(body.sdp, 'utf8') > MAX_SDP_BYTES) {
+    return { ok: false, error: 'SDP payload exceeds maximum size' };
+  }
+  if (!body.sdp.includes('v=')) {
+    return { ok: false, error: 'Malformed SDP payload: missing version line (v=)' };
+  }
+  return { ok: true, sdp: body.sdp };
+}
+
+function validateIceCandidate(
+  body: Record<string, unknown>,
+):
+  | {
+      readonly ok: true;
+      readonly candidate: string;
+      readonly sdpMid: string | null;
+      readonly sdpMLineIndex: number | null;
+    }
+  | { readonly ok: false; readonly error: string } {
+  if (typeof body.candidate !== 'string' || body.candidate.trim().length === 0) {
+    return { ok: false, error: 'Missing or empty ICE candidate' };
+  }
+  if (Buffer.byteLength(body.candidate, 'utf8') > MAX_CANDIDATE_BYTES) {
+    return { ok: false, error: 'ICE candidate exceeds maximum size' };
+  }
+  const sdpMid = body.sdpMid === undefined || body.sdpMid === null ? null : String(body.sdpMid);
+  let sdpMLineIndex: number | null = null;
+  if (body.sdpMLineIndex !== undefined && body.sdpMLineIndex !== null) {
+    const idx = Number(body.sdpMLineIndex);
+    if (!Number.isInteger(idx) || idx < 0) {
+      return { ok: false, error: 'Invalid sdpMLineIndex: must be a non-negative integer' };
+    }
+    sdpMLineIndex = idx;
+  }
+  return { ok: true, candidate: body.candidate, sdpMid, sdpMLineIndex };
 }
 
 const DEFAULT_WEB_SINK_SCOPES: readonly DisplayCapabilityScope[] = [
@@ -108,6 +193,14 @@ export class OsmiumWebSink {
   readonly session: RemoteDisplaySession;
   readonly #server: http.Server;
   readonly #sseClients = new Set<http.ServerResponse>();
+  readonly #webrtcSessions = new Map<
+    string,
+    {
+      offer: WebRtcSessionDescription | null;
+      answer: WebRtcSessionDescription | null;
+      candidates: WebRtcIceCandidate[];
+    }
+  >();
   #grantedScopes = new Set<DisplayCapabilityScope>(DEFAULT_WEB_SINK_SCOPES);
   #eventsHandled = 0;
 
@@ -179,7 +272,8 @@ export class OsmiumWebSink {
   }
 
   async #handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const url = req.url ?? '/';
+    const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const url = parsedUrl.pathname;
 
     if (req.method === 'GET' && url === '/') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -254,8 +348,164 @@ export class OsmiumWebSink {
       return;
     }
 
+    if (req.method === 'GET' && url === '/api/webrtc/state') {
+      if (!this.#grantedScopes.has('display.view')) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Capability denied: missing display.view scope' }));
+        return;
+      }
+      const rawSessionId = parsedUrl.searchParams.get('sessionId');
+      if (rawSessionId !== null) {
+        const sessionId = normalizeSessionId(rawSessionId);
+        if (!sessionId) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid sessionId' }));
+          return;
+        }
+        const entry = this.#webrtcSessions.get(sessionId);
+        if (!entry) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'WebRTC session not found' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            session: this.#snapshotWebRtcSession(sessionId, entry),
+            isHardwareCodec: false,
+          }),
+        );
+        return;
+      }
+      const sessions = [...this.#webrtcSessions.entries()].map(([sessionId, entry]) =>
+        this.#snapshotWebRtcSession(sessionId, entry),
+      );
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ sessions, isHardwareCodec: false }));
+      return;
+    }
+
+    if (
+      req.method === 'POST' &&
+      (url === '/api/webrtc/offer' || url === '/api/webrtc/answer')
+    ) {
+      if (!this.#grantedScopes.has('display.view')) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Capability denied: missing display.view scope' }));
+        return;
+      }
+      const body = await this.#readJson(req);
+      const sessionId = normalizeSessionId(body.sessionId);
+      if (!sessionId) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid or missing sessionId' }));
+        return;
+      }
+      const expectedType = url === '/api/webrtc/offer' ? 'offer' : 'answer';
+      const validated = validateSdp(body, expectedType);
+      if (!validated.ok) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: validated.error }));
+        return;
+      }
+      const entry = this.#getOrCreateWebRtcSession(sessionId);
+      const description: WebRtcSessionDescription = {
+        type: expectedType,
+        sdp: validated.sdp,
+        updatedAt: Date.now(),
+      };
+      if (expectedType === 'offer') {
+        entry.offer = description;
+      } else {
+        entry.answer = description;
+      }
+      this.#eventsHandled += 1;
+      this.broadcastState();
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          session: this.#snapshotWebRtcSession(sessionId, entry),
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && url === '/api/webrtc/ice') {
+      if (!this.#grantedScopes.has('display.view')) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Capability denied: missing display.view scope' }));
+        return;
+      }
+      const body = await this.#readJson(req);
+      const sessionId = normalizeSessionId(body.sessionId);
+      if (!sessionId) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid or missing sessionId' }));
+        return;
+      }
+      const validated = validateIceCandidate(body);
+      if (!validated.ok) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: validated.error }));
+        return;
+      }
+      const entry = this.#getOrCreateWebRtcSession(sessionId);
+      if (entry.candidates.length >= MAX_ICE_CANDIDATES_PER_SESSION) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'ICE candidate limit exceeded for session' }));
+        return;
+      }
+      entry.candidates.push({
+        candidate: validated.candidate,
+        sdpMid: validated.sdpMid,
+        sdpMLineIndex: validated.sdpMLineIndex,
+        addedAt: Date.now(),
+      });
+      this.#eventsHandled += 1;
+      this.broadcastState();
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          session: this.#snapshotWebRtcSession(sessionId, entry),
+        }),
+      );
+      return;
+    }
+
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'Not found' }));
+  }
+
+  #getOrCreateWebRtcSession(sessionId: string): {
+    offer: WebRtcSessionDescription | null;
+    answer: WebRtcSessionDescription | null;
+    candidates: WebRtcIceCandidate[];
+  } {
+    let entry = this.#webrtcSessions.get(sessionId);
+    if (!entry) {
+      entry = { offer: null, answer: null, candidates: [] };
+      this.#webrtcSessions.set(sessionId, entry);
+    }
+    return entry;
+  }
+
+  #snapshotWebRtcSession(
+    sessionId: string,
+    entry: {
+      offer: WebRtcSessionDescription | null;
+      answer: WebRtcSessionDescription | null;
+      candidates: WebRtcIceCandidate[];
+    },
+  ): WebRtcSignalingSession {
+    return {
+      sessionId,
+      offer: entry.offer,
+      answer: entry.answer,
+      candidates: [...entry.candidates],
+      isHardwareCodec: false,
+    };
   }
 
   async #readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
